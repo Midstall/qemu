@@ -3649,6 +3649,75 @@ static const TypeInfo riscv_cpu_type_infos[] = {
 #endif
     ),
 
+    /*
+     * Midstall River SoCs, built with the Harbor framework: Creek V1 (rc1-s,
+     * no FPU) and Delta V1 (rc1-f, with FPU). Both are Sv39 plus bare
+     * paging, no PMP, one hart.
+     *
+     * Parented on TYPE_RISCV_VENDOR_CPU rather than TYPE_RISCV_BARE_CPU:
+     * set_satp_mode_default_map() force-resets a bare CPU's max_satp_mode to
+     * VM_1_10_MBARE unless the user passes sv39=on, so a TYPE_RISCV_BARE_CPU
+     * parent would leave Sv39 unreachable despite .cfg.max_satp_mode below.
+     * Modelled on the thead-c906 definition, which does not hit that
+     * warning.
+     *
+     * priv_spec is pinned to PRIV_VERSION_1_11_0, not left to inherit
+     * 1.10.0 and not raised to 1.12.0. River implements mconfigptr (a
+     * Priv-1.12 CSR) but not menvcfg. Weir (the firmware) probes menvcfg at
+     * boot and uses menvcfg.STCE to decide whether Sstc is usable; if QEMU
+     * declared Priv-1.12 it would synthesize menvcfg, Weir would enable
+     * Sstc, and that probe path would never run on the real Arty S7 where
+     * the CSR is absent. Priv-1.11 reproduces the hardware's observable
+     * behaviour. Do not raise this without re-checking Weir's probe at
+     * weir/src/arch/riscv/mode.zig.
+     */
+    DEFINE_RISCV_CPU(TYPE_RISCV_CPU_MIDSTALL_CREEK_V1, TYPE_RISCV_VENDOR_CPU,
+        .misa_mxl_max = MXL_RV64,
+        .misa_ext = RVI | RVM | RVA | RVC | RVS | RVU,
+        .priv_spec = PRIV_VERSION_1_11_0,
+        .cfg.ext_zicsr = true,
+        .cfg.ext_zifencei = true,
+        .cfg.mmu = true,
+        /*
+         * River has no PMP. This documents that intent rather than
+         * disabling anything: riscv_cpu_cfg_merge() only ORs bools
+         * together, so a def-level "false" can never clear a bit a parent
+         * class already set. It is correct here only because
+         * TYPE_RISCV_VENDOR_CPU leaves pmp at its zero-initialised default.
+         */
+        .cfg.pmp = false,
+        .cfg.max_satp_mode = VM_1_10_SV39,
+        /* .bare = true clears ext_zihpm by disabling all PMU extensions */
+        .bare = true,
+        /*
+         * river/packages/river/lib/src/csr_address.dart is the source of
+         * truth for what CSRs River implements: it lists mcycle (0xB00) and
+         * minstret (0xB02), so Zicntr is real, but it has no mhpmcounter
+         * or mhpmevent entries, so Zihpm is not implemented.
+         */
+        .cfg.ext_zicntr = true,
+        .cfg.ext_zihpm = false,
+    ),
+    DEFINE_RISCV_CPU(TYPE_RISCV_CPU_MIDSTALL_DELTA_V1, TYPE_RISCV_VENDOR_CPU,
+        .misa_mxl_max = MXL_RV64,
+        .misa_ext = RVI | RVM | RVA | RVC | RVS | RVU | RVF | RVD,
+        .priv_spec = PRIV_VERSION_1_11_0,
+        .cfg.ext_zicsr = true,
+        .cfg.ext_zifencei = true,
+        .cfg.mmu = true,
+        /* See the Creek V1 def above: documents intent, not a real gate. */
+        .cfg.pmp = false,
+        .cfg.max_satp_mode = VM_1_10_SV39,
+        /* .bare = true clears ext_zihpm by disabling all PMU extensions */
+        .bare = true,
+        /*
+         * See the Creek V1 def above: csr_address.dart is the source of
+         * truth for Zicntr/Zihpm.
+         */
+        .cfg.ext_zicntr = true,
+        .cfg.ext_zihpm = false,
+    ),
+
 #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
     DEFINE_RISCV_CPU(TYPE_RISCV_CPU_BASE128, TYPE_RISCV_DYNAMIC_CPU,
         .cfg.max_satp_mode = VM_1_10_SV57,

@@ -41,6 +41,15 @@ config OPENTITAN
     select SIFIVE_PLIC
     select UNIMP
 
+config RIVER
+    bool
+    default y
+    depends on RISCV64
+    select DEVICE_TREE
+    select RISCV_ACLINT
+    select SERIAL_MM
+    select SIFIVE_PLIC
+
 config RISCV_VIRT
     bool
     default y
