@@ -2297,7 +2297,15 @@ static sd_rsp_type_t sd_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
     }
 
     if (sd_is_spi(sd)) {
-        sd->state = sd_ready_state;
+        /*
+         * SPI mode has no exposed card state machine: real cards go
+         * straight from idle to being ready for data commands once
+         * ACMD41 reports power-up complete.  Land in sd_transfer_state
+         * (instead of sd_ready_state, which only matters for the
+         * native SD identification flow) so that CMD16/CMD17 and
+         * friends are legal immediately, as they are on real hardware.
+         */
+        sd->state = sd_transfer_state;
         return sd_r1;
     } else {
         if (FIELD_EX32(sd->ocr & req.arg, OCR, VDD_VOLTAGE_WINDOW)) {
