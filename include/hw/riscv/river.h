@@ -11,6 +11,8 @@
 
 #include "hw/core/boards.h"
 #include "hw/riscv/riscv_hart.h"
+#include "hw/ssi/harbor_qspi.h"
+#include "hw/ssi/harbor_spi.h"
 #include "qom/object.h"
 
 #define TYPE_RIVER_MACHINE MACHINE_TYPE_NAME("river")
@@ -40,6 +42,8 @@ struct RiverMachineState {
     RISCVHartArrayState cpus;
     DeviceState *plic;
     MemoryRegion sram;
+    HarborQspiState qspi;
+    HarborSpiState spi;
 
     RiverSocKind soc;
     uint64_t fsbl_offset;

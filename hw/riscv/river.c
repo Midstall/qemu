@@ -15,7 +15,9 @@
 #include "qapi/visitor.h"
 #include "target/riscv/cpu.h"
 #include "target/riscv/cpu_bits.h"
+#include "hw/block/flash.h"
 #include "hw/core/boards.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
 #include "hw/char/serial-mm.h"
 #include "hw/intc/riscv_aclint.h"
@@ -23,7 +25,12 @@
 #include "hw/riscv/boot.h"
 #include "hw/riscv/machines-qom.h"
 #include "hw/riscv/river.h"
+#include "hw/sd/sd.h"
+#include "hw/ssi/harbor_qspi.h"
+#include "hw/ssi/harbor_spi.h"
+#include "hw/ssi/ssi.h"
 #include "system/address-spaces.h"
+#include "system/blockdev.h"
 #include "system/device_tree.h"
 #include "system/system.h"
 
@@ -71,6 +78,53 @@ static const char *river_get_default_cpu_type(const MachineState *ms)
 
     return s->soc == RIVER_SOC_DELTA_V1 ? TYPE_RISCV_CPU_MIDSTALL_DELTA_V1
                                         : TYPE_RISCV_CPU_MIDSTALL_CREEK_V1;
+}
+
+/*
+ * The flash partition map, as a device tree `fixed-partitions` node (the
+ * standard Linux MTD binding). An FPGA target reserves slot 0 for the
+ * config bitstream, so fsbl-offset is not zero and river-fsbl starts after
+ * it; an ASIC has no bitstream and passes fsbl-offset=0.
+ */
+static void river_create_flash_partitions(RiverMachineState *s,
+                                          const MemMapEntry *memmap,
+                                          const char *flash_node)
+{
+    void *fdt = MACHINE(s)->fdt;
+    hwaddr firmware_offset = s->fsbl_offset + RIVER_FSBL_SIZE;
+    char *parts = g_strdup_printf("%s/partitions", flash_node);
+    char *node;
+
+    qemu_fdt_add_subnode(fdt, parts);
+    qemu_fdt_setprop_string(fdt, parts, "compatible", "fixed-partitions");
+    qemu_fdt_setprop_cell(fdt, parts, "#address-cells", 1);
+    qemu_fdt_setprop_cell(fdt, parts, "#size-cells", 1);
+
+    if (s->fsbl_offset > 0) {
+        node = g_strdup_printf("%s/partition@0", parts);
+        qemu_fdt_add_subnode(fdt, node);
+        qemu_fdt_setprop_string(fdt, node, "label", "fpga-bitstream");
+        qemu_fdt_setprop_cells(fdt, node, "reg", 0, s->fsbl_offset);
+        g_free(node);
+    }
+
+    node = g_strdup_printf("%s/partition@%" HWADDR_PRIx, parts,
+                           s->fsbl_offset);
+    qemu_fdt_add_subnode(fdt, node);
+    qemu_fdt_setprop_string(fdt, node, "label", "river-fsbl");
+    qemu_fdt_setprop_cells(fdt, node, "reg", s->fsbl_offset,
+                           RIVER_FSBL_SIZE);
+    g_free(node);
+
+    node = g_strdup_printf("%s/partition@%" HWADDR_PRIx, parts,
+                           firmware_offset);
+    qemu_fdt_add_subnode(fdt, node);
+    qemu_fdt_setprop_string(fdt, node, "label", "river-firmware");
+    qemu_fdt_setprop_cells(fdt, node, "reg", firmware_offset,
+                           memmap[RIVER_DEV_FLASH].size - firmware_offset);
+    g_free(node);
+
+    g_free(parts);
 }
 
 static void river_create_fdt(RiverMachineState *s, const MemMapEntry *memmap)
@@ -235,10 +289,127 @@ static void river_create_fdt(RiverMachineState *s, const MemMapEntry *memmap)
     qemu_fdt_setprop_string(fdt, "/chosen", "stdout-path", name);
     g_free(name);
 
+    /* SPI NOR flash: the XIP window and its partition map */
+    name = g_strdup_printf("/soc/spi-nor@%" HWADDR_PRIx,
+                           memmap[RIVER_DEV_FLASH].base);
+    qemu_fdt_add_subnode(fdt, name);
+    qemu_fdt_setprop_string(fdt, name, "compatible", "jedec,spi-nor");
+    qemu_fdt_setprop_cells(fdt, name, "reg", memmap[RIVER_DEV_FLASH].base,
+                           memmap[RIVER_DEV_FLASH].size);
+    qemu_fdt_setprop_cell(fdt, name, "spi-max-frequency", 50000000);
+    qemu_fdt_setprop_cell(fdt, name, "spi-tx-bus-width", 4);
+    river_create_flash_partitions(s, memmap, name);
+    g_free(name);
+
+    /* SPI master, with an SD card in SPI mode on chip select 0 */
+    name = g_strdup_printf("/soc/spi@%" HWADDR_PRIx,
+                           memmap[RIVER_DEV_SPI].base);
+    qemu_fdt_add_subnode(fdt, name);
+    {
+        static const char * const compat[2] = {
+            "harbor,spi", "opencores,spi-oc"
+        };
+        qemu_fdt_setprop_string_array(fdt, name, "compatible",
+                                      (char **)&compat, ARRAY_SIZE(compat));
+    }
+    qemu_fdt_setprop_cells(fdt, name, "reg", memmap[RIVER_DEV_SPI].base,
+                           memmap[RIVER_DEV_SPI].size);
+    qemu_fdt_setprop_cell(fdt, name, "num-cs", 1);
+    qemu_fdt_setprop_cell(fdt, name, "#address-cells", 1);
+    qemu_fdt_setprop_cell(fdt, name, "#size-cells", 0);
+    qemu_fdt_setprop_cell(fdt, name, "interrupt-parent", plic_phandle);
+    qemu_fdt_setprop_cell(fdt, name, "interrupts", RIVER_SPI_IRQ);
+    if (s->soc == RIVER_SOC_DELTA_V1) {
+        qemu_fdt_setprop(fdt, name, "harbor,dma", NULL, 0);
+    }
+    g_free(name);
+
+    name = g_strdup_printf("/soc/spi@%" HWADDR_PRIx "/mmc@0",
+                           memmap[RIVER_DEV_SPI].base);
+    qemu_fdt_add_subnode(fdt, name);
+    qemu_fdt_setprop_string(fdt, name, "compatible", "mmc-spi-slot");
+    qemu_fdt_setprop_cell(fdt, name, "reg", 0);
+    qemu_fdt_setprop_cell(fdt, name, "spi-max-frequency", 12000000);
+    qemu_fdt_setprop_cells(fdt, name, "voltage-ranges", 0xce4, 0xce4);
+    g_free(name);
+
     if (ms->kernel_cmdline && *ms->kernel_cmdline) {
         qemu_fdt_setprop_string(fdt, "/chosen", "bootargs",
                                 ms->kernel_cmdline);
     }
+}
+
+/*
+ * The QSPI flash controller: its bus port IS the XIP window at
+ * RIVER_DEV_FLASH. A stock m25p80 (n25q128a13, 16MB) behind it stands in
+ * for Harbor's HarborSpiFlashController; the -drive backing it uses IF_MTD,
+ * the QEMU convention for SPI NOR, with an IF_PFLASH fallback so an
+ * existing River command line keeps working.
+ */
+static void river_create_flash(RiverMachineState *s,
+                               const MemMapEntry *memmap)
+{
+    DeviceState *flash_dev;
+    DriveInfo *dinfo;
+    qemu_irq flash_cs;
+
+    object_initialize_child(OBJECT(s), "qspi", &s->qspi, TYPE_HARBOR_QSPI);
+    object_property_set_uint(OBJECT(&s->qspi), "size",
+                             memmap[RIVER_DEV_FLASH].size, &error_abort);
+    sysbus_realize(SYS_BUS_DEVICE(&s->qspi), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->qspi), 0,
+                    memmap[RIVER_DEV_FLASH].base);
+
+    dinfo = drive_get(IF_MTD, 0, 0);
+    if (!dinfo) {
+        dinfo = drive_get(IF_PFLASH, 0, 0);
+    }
+
+    flash_dev = qdev_new("n25q128a13");
+    if (dinfo) {
+        qdev_prop_set_drive(flash_dev, "drive",
+                            blk_by_legacy_dinfo(dinfo));
+    }
+    qdev_realize_and_unref(flash_dev, BUS(s->qspi.spi), &error_fatal);
+
+    flash_cs = qdev_get_gpio_in_named(flash_dev, SSI_GPIO_CS, 0);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->qspi), 0, flash_cs);
+}
+
+/*
+ * The SPI master, with a Pmod SD card in SPI mode on chip select 0. Task 5
+ * adds the DMA engine; this only wires the PIO device and the SD card.
+ */
+static void river_create_spi(RiverMachineState *s, const MemMapEntry *memmap)
+{
+    DeviceState *sd_dev, *card;
+    DriveInfo *dinfo;
+    qemu_irq sd_cs;
+
+    object_initialize_child(OBJECT(s), "spi", &s->spi, TYPE_HARBOR_SPI);
+    object_property_set_uint(OBJECT(&s->spi), "clock-frequency",
+                             RIVER_CLOCK_FREQ, &error_abort);
+    object_property_set_bool(OBJECT(&s->spi), "dma",
+                             s->soc == RIVER_SOC_DELTA_V1, &error_abort);
+    sysbus_realize(SYS_BUS_DEVICE(&s->spi), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->spi), 0, memmap[RIVER_DEV_SPI].base);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->spi), 0,
+                       qdev_get_gpio_in(DEVICE(s->plic), RIVER_SPI_IRQ));
+
+    /* The Pmod SD on JA: an SD card in SPI mode on chip select 0. */
+    sd_dev = ssi_create_peripheral(s->spi.spi, "ssi-sd");
+
+    dinfo = drive_get(IF_SD, 0, 0);
+    card = qdev_new(TYPE_SD_CARD_SPI);
+    if (dinfo) {
+        qdev_prop_set_drive_err(card, "drive",
+                                blk_by_legacy_dinfo(dinfo), &error_fatal);
+    }
+    qdev_realize_and_unref(card, qdev_get_child_bus(sd_dev, "sd-bus"),
+                           &error_fatal);
+
+    sd_cs = qdev_get_gpio_in_named(sd_dev, SSI_GPIO_CS, 0);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->spi), 1, sd_cs);
 }
 
 static void river_machine_init(MachineState *machine)
@@ -268,6 +439,17 @@ static void river_machine_init(MachineState *machine)
     object_property_set_str(OBJECT(&s->cpus), "cpu-type",
                             machine->cpu_type, &error_abort);
     object_property_set_int(OBJECT(&s->cpus), "num-harts", 1, &error_abort);
+
+    /*
+     * The hart resets into the flash XIP window at the river-fsbl partition.
+     * On an FPGA target slot 0 holds the config bitstream, so the offset is
+     * not zero; an ASIC has no bitstream and passes fsbl-offset=0. This must
+     * be set before realize: riscv_hart.c copies resetvec into each hart at
+     * realize time.
+     */
+    qdev_prop_set_uint64(DEVICE(&s->cpus), "resetvec",
+                         memmap[RIVER_DEV_FLASH].base + s->fsbl_offset);
+
     sysbus_realize(SYS_BUS_DEVICE(&s->cpus), &error_fatal);
 
     /* DRAM */
@@ -313,15 +495,13 @@ static void river_machine_init(MachineState *machine)
                    qdev_get_gpio_in(DEVICE(s->plic), RIVER_UART_IRQ),
                    RIVER_UART_BAUDBASE, serial_hd(0), DEVICE_LITTLE_ENDIAN);
 
+    river_create_flash(s, memmap);
+
+    river_create_spi(s, memmap);
+
     river_create_fdt(s, memmap);
 
     riscv_boot_info_init(&boot_info, &s->cpus);
-
-    if (machine->firmware) {
-        hwaddr load_addr = memmap[RIVER_DEV_DRAM].base;
-        riscv_load_firmware(machine, &boot_info, machine->firmware,
-                            &load_addr, NULL);
-    }
 }
 
 static const QEnumLookup RiverSocKind_lookup = {

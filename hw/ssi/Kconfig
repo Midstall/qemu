@@ -1,3 +1,11 @@
+config HARBOR_QSPI
+    bool
+    select SSI
+
+config HARBOR_SPI
+    bool
+    select SSI
+
 config PL022
     bool
     select SSI
