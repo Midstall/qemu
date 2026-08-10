@@ -301,37 +301,58 @@ static void river_create_fdt(RiverMachineState *s, const MemMapEntry *memmap)
     river_create_flash_partitions(s, memmap, name);
     g_free(name);
 
-    /* SPI master, with an SD card in SPI mode on chip select 0 */
-    name = g_strdup_printf("/soc/spi@%" HWADDR_PRIx,
-                           memmap[RIVER_DEV_SPI].base);
-    qemu_fdt_add_subnode(fdt, name);
-    {
-        static const char * const compat[2] = {
-            "harbor,spi", "opencores,spi-oc"
-        };
-        qemu_fdt_setprop_string_array(fdt, name, "compatible",
-                                      (char **)&compat, ARRAY_SIZE(compat));
-    }
-    qemu_fdt_setprop_cells(fdt, name, "reg", memmap[RIVER_DEV_SPI].base,
-                           memmap[RIVER_DEV_SPI].size);
-    qemu_fdt_setprop_cell(fdt, name, "num-cs", 1);
-    qemu_fdt_setprop_cell(fdt, name, "#address-cells", 1);
-    qemu_fdt_setprop_cell(fdt, name, "#size-cells", 0);
-    qemu_fdt_setprop_cell(fdt, name, "interrupt-parent", plic_phandle);
-    qemu_fdt_setprop_cell(fdt, name, "interrupts", RIVER_SPI_IRQ);
-    if (s->soc == RIVER_SOC_DELTA_V1) {
-        qemu_fdt_setprop(fdt, name, "harbor,dma", NULL, 0);
-    }
-    g_free(name);
+    if (delta) {
+        /*
+         * Delta V1 carries a native Harbor SD/SDIO/eMMC host at
+         * RIVER_DEV_SPI's address, never a SPI master. Matches
+         * dmasdio-3333/delta_v1.dts's sdhci@10001000 node exactly (node
+         * name, properties, interrupt number).
+         */
+        name = g_strdup_printf("/soc/sdhci@%" HWADDR_PRIx,
+                               memmap[RIVER_DEV_SPI].base);
+        qemu_fdt_add_subnode(fdt, name);
+        qemu_fdt_setprop_string(fdt, name, "compatible", "harbor,sdhci");
+        qemu_fdt_setprop_cells(fdt, name, "reg", memmap[RIVER_DEV_SPI].base,
+                               memmap[RIVER_DEV_SPI].size);
+        qemu_fdt_setprop_cell(fdt, name, "interrupt-parent", plic_phandle);
+        qemu_fdt_setprop_cell(fdt, name, "interrupts", RIVER_SPI_IRQ);
+        qemu_fdt_setprop_cell(fdt, name, "bus-width", 4);
+        qemu_fdt_setprop_cell(fdt, name, "max-frequency", 50000000);
+        g_free(name);
+    } else {
+        /*
+         * Creek V1 carries the Harbor SPI master, with an SD card in SPI
+         * mode on chip select 0. Creek's SPI has no DMA, so no
+         * "harbor,dma" property is ever emitted here.
+         */
+        name = g_strdup_printf("/soc/spi@%" HWADDR_PRIx,
+                               memmap[RIVER_DEV_SPI].base);
+        qemu_fdt_add_subnode(fdt, name);
+        {
+            static const char * const compat[2] = {
+                "harbor,spi", "opencores,spi-oc"
+            };
+            qemu_fdt_setprop_string_array(fdt, name, "compatible",
+                                          (char **)&compat, ARRAY_SIZE(compat));
+        }
+        qemu_fdt_setprop_cells(fdt, name, "reg", memmap[RIVER_DEV_SPI].base,
+                               memmap[RIVER_DEV_SPI].size);
+        qemu_fdt_setprop_cell(fdt, name, "num-cs", 1);
+        qemu_fdt_setprop_cell(fdt, name, "#address-cells", 1);
+        qemu_fdt_setprop_cell(fdt, name, "#size-cells", 0);
+        qemu_fdt_setprop_cell(fdt, name, "interrupt-parent", plic_phandle);
+        qemu_fdt_setprop_cell(fdt, name, "interrupts", RIVER_SPI_IRQ);
+        g_free(name);
 
-    name = g_strdup_printf("/soc/spi@%" HWADDR_PRIx "/mmc@0",
-                           memmap[RIVER_DEV_SPI].base);
-    qemu_fdt_add_subnode(fdt, name);
-    qemu_fdt_setprop_string(fdt, name, "compatible", "mmc-spi-slot");
-    qemu_fdt_setprop_cell(fdt, name, "reg", 0);
-    qemu_fdt_setprop_cell(fdt, name, "spi-max-frequency", 12000000);
-    qemu_fdt_setprop_cells(fdt, name, "voltage-ranges", 0xce4, 0xce4);
-    g_free(name);
+        name = g_strdup_printf("/soc/spi@%" HWADDR_PRIx "/mmc@0",
+                               memmap[RIVER_DEV_SPI].base);
+        qemu_fdt_add_subnode(fdt, name);
+        qemu_fdt_setprop_string(fdt, name, "compatible", "mmc-spi-slot");
+        qemu_fdt_setprop_cell(fdt, name, "reg", 0);
+        qemu_fdt_setprop_cell(fdt, name, "spi-max-frequency", 12000000);
+        qemu_fdt_setprop_cells(fdt, name, "voltage-ranges", 0xce4, 0xce4);
+        g_free(name);
+    }
 
     if (ms->kernel_cmdline && *ms->kernel_cmdline) {
         qemu_fdt_setprop_string(fdt, "/chosen", "bootargs",
@@ -377,8 +398,10 @@ static void river_create_flash(RiverMachineState *s,
 }
 
 /*
- * The SPI master, with a Pmod SD card in SPI mode on chip select 0. Task 5
- * adds the DMA engine; this only wires the PIO device and the SD card.
+ * Creek V1's SPI master, with a Pmod SD card in SPI mode on chip select 0.
+ * Only Creek ever calls this: Creek's hardware has no SPI DMA, so "dma" is
+ * always false here. harbor_spi.c keeps its DMA engine for a future SoC
+ * that does carry it; see hw/ssi/harbor_spi.c.
  */
 static void river_create_spi(RiverMachineState *s, const MemMapEntry *memmap)
 {
@@ -389,8 +412,7 @@ static void river_create_spi(RiverMachineState *s, const MemMapEntry *memmap)
     object_initialize_child(OBJECT(s), "spi", &s->spi, TYPE_HARBOR_SPI);
     object_property_set_uint(OBJECT(&s->spi), "clock-frequency",
                              RIVER_CLOCK_FREQ, &error_abort);
-    object_property_set_bool(OBJECT(&s->spi), "dma",
-                             s->soc == RIVER_SOC_DELTA_V1, &error_abort);
+    object_property_set_bool(OBJECT(&s->spi), "dma", false, &error_abort);
     sysbus_realize(SYS_BUS_DEVICE(&s->spi), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->spi), 0, memmap[RIVER_DEV_SPI].base);
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->spi), 0,
@@ -410,6 +432,34 @@ static void river_create_spi(RiverMachineState *s, const MemMapEntry *memmap)
 
     sd_cs = qdev_get_gpio_in_named(sd_dev, SSI_GPIO_CS, 0);
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->spi), 1, sd_cs);
+}
+
+/*
+ * Delta V1's storage host: a native Harbor SD/SDIO/eMMC host at
+ * RIVER_DEV_SPI's address, with a plain sd-card on its bus backed by the
+ * if=sd drive. Delta V1 has no SPI master at all; only Creek V1 wires up
+ * river_create_spi().
+ */
+static void river_create_sdio(RiverMachineState *s, const MemMapEntry *memmap)
+{
+    DeviceState *card;
+    DriveInfo *dinfo;
+
+    object_initialize_child(OBJECT(s), "sdio", &s->sdio, TYPE_HARBOR_SDHCI);
+    sysbus_realize(SYS_BUS_DEVICE(&s->sdio), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->sdio), 0, memmap[RIVER_DEV_SPI].base);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->sdio), 0,
+                       qdev_get_gpio_in(DEVICE(s->plic), RIVER_SPI_IRQ));
+
+    dinfo = drive_get(IF_SD, 0, 0);
+    card = qdev_new(TYPE_SD_CARD);
+    if (dinfo) {
+        qdev_prop_set_drive_err(card, "drive",
+                                blk_by_legacy_dinfo(dinfo), &error_fatal);
+    }
+    qdev_realize_and_unref(card,
+                           qdev_get_child_bus(DEVICE(&s->sdio), "sd-bus"),
+                           &error_fatal);
 }
 
 static void river_machine_init(MachineState *machine)
@@ -497,7 +547,11 @@ static void river_machine_init(MachineState *machine)
 
     river_create_flash(s, memmap);
 
-    river_create_spi(s, memmap);
+    if (s->soc == RIVER_SOC_DELTA_V1) {
+        river_create_sdio(s, memmap);
+    } else {
+        river_create_spi(s, memmap);
+    }
 
     river_create_fdt(s, memmap);
 

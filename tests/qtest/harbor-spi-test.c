@@ -1,6 +1,15 @@
 /*
  * QTest for the Harbor SPI master
  *
+ * Only Creek V1 carries a Harbor SPI master; Delta V1 carries a native
+ * SD/SDIO/eMMC host instead (see harbor-sdhci-test.c) and has no SPI master
+ * at all. The river machine therefore never enables the "dma" property on
+ * any SPI master it creates: Creek's SPI hardware has no DMA, and Delta
+ * has no SPI master to enable it on. The DMA-enabled tests that used to run
+ * against "-M river,soc=delta-v1" were removed for this reason; the DMA
+ * engine itself is kept in hw/ssi/harbor_spi.c for a future SoC that does
+ * carry it, but no qtest machine can reach a dma-enabled instance today.
+ *
  * Copyright (c) 2026 Midstall Software
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -35,7 +44,7 @@
 
 #define DMA_CTRL_START  (1 << 0)
 
-/* A scratch address inside delta-v1's DRAM (0x80000000 + 256 MiB). */
+/* A scratch address inside River's DRAM (0x80000000, 1 MiB in). */
 #define DMA_TARGET      0x80100000
 
 static void test_reset_values(void)
@@ -100,11 +109,13 @@ static void test_cs_register(void)
 /*
  * STATUS_DMA_BUSY sits where the old (wrong) STATUS_OVERRUN used to. Guard
  * against that collision resurfacing: with no DMA activity yet, both DMA
- * bits must read clear.
+ * bits must read clear. Creek V1 is the only SoC with a SPI master, so this
+ * runs against soc=creek-v1; the bit layout being checked here does not
+ * depend on the dma property.
  */
 static void test_status_bits_no_overrun_collision(void)
 {
-    QTestState *qts = qtest_init("-M river,soc=delta-v1");
+    QTestState *qts = qtest_init("-M river,soc=creek-v1");
 
     g_assert_cmphex(qtest_readl(qts, R_STATUS) &
                     (STATUS_DMA_BUSY | STATUS_DMA_DONE), ==, 0);
@@ -120,113 +131,6 @@ static void test_status_write_only_with_dma(void)
 
     qtest_writel(qts, R_STATUS, 0xFFFFFFFF);
     g_assert_cmphex(qtest_readl(qts, R_STATUS), ==, before);
-
-    qtest_quit(qts);
-}
-
-/* With DMA, a STATUS write only clears DMA_DONE (write-1-to-clear). */
-static void test_status_dma_done_write_one_to_clear(void)
-{
-    QTestState *qts = qtest_init("-M river,soc=delta-v1");
-
-    qtest_writel(qts, R_CTRL, CTRL_ENABLE | CTRL_LOOPBACK);
-    qtest_writeq(qts, R_DMA_ADDR, DMA_TARGET);
-    qtest_writel(qts, R_DMA_LEN, 8);
-    qtest_writel(qts, R_DMA_CTRL, DMA_CTRL_START);
-
-    g_assert_cmphex(qtest_readl(qts, R_STATUS) & STATUS_DMA_DONE, ==,
-                    STATUS_DMA_DONE);
-
-    qtest_writel(qts, R_STATUS, STATUS_DMA_DONE);
-    g_assert_cmphex(qtest_readl(qts, R_STATUS) & STATUS_DMA_DONE, ==, 0);
-
-    qtest_quit(qts);
-}
-
-/*
- * The driver's busy handshake (harbor_spi.zig readDma): the first STATUS
- * read after DMA_CTRL=START must observe DMA_BUSY set, and it must still
- * read set on the very next read too (the driver's own confirmatory
- * re-check, see test_dma_busy_handshake_driver_order() below for why that
- * second read matters), before finally clearing.
- */
-static void test_dma_busy_handshake(void)
-{
-    QTestState *qts = qtest_init("-M river,soc=delta-v1");
-
-    qtest_writel(qts, R_CTRL, CTRL_ENABLE | CTRL_LOOPBACK);
-    qtest_writeq(qts, R_DMA_ADDR, DMA_TARGET);
-    qtest_writel(qts, R_DMA_LEN, 8);
-    qtest_writel(qts, R_DMA_CTRL, DMA_CTRL_START);
-
-    g_assert_cmphex(qtest_readl(qts, R_STATUS) & STATUS_DMA_BUSY, ==,
-                    STATUS_DMA_BUSY);
-    g_assert_cmphex(qtest_readl(qts, R_STATUS) & STATUS_DMA_BUSY, ==,
-                    STATUS_DMA_BUSY);
-    g_assert_cmphex(qtest_readl(qts, R_STATUS) & STATUS_DMA_BUSY, ==, 0);
-
-    qtest_quit(qts);
-}
-
-/*
- * The exact poll shape of harbor_spi.zig readDma() (lines 138-190), not the
- * simplified two-read version above. Each of the driver's two while loops
- * exits the instant its condition is met (QEMU's engine is synchronous, so
- * that is on the very first read), and is immediately followed by a second,
- * confirmatory read that decides "never started" / "never finished". A
- * successful transfer is therefore observed over exactly four STATUS reads
- * in this order: BUSY set, BUSY set, BUSY clear, BUSY clear. Getting this
- * wrong (e.g. clearing dma_busy on the first read instead of the second)
- * makes the driver's confirmatory read see BUSY already gone and fail the
- * transfer with "never started" even though the engine ran, which is
- * exactly the bug this test guards against.
- */
-static void test_dma_busy_handshake_driver_order(void)
-{
-    QTestState *qts = qtest_init("-M river,soc=delta-v1");
-
-    qtest_writel(qts, R_CTRL, CTRL_ENABLE | CTRL_LOOPBACK);
-    qtest_writeq(qts, R_DMA_ADDR, DMA_TARGET);
-    qtest_writel(qts, R_DMA_LEN, 8);
-    qtest_writel(qts, R_DMA_CTRL, DMA_CTRL_START);
-
-    /* Loop 1 condition: exits immediately, engine already started. */
-    g_assert_cmphex(qtest_readl(qts, R_STATUS) & STATUS_DMA_BUSY, ==,
-                    STATUS_DMA_BUSY);
-    /* Confirmatory "never started?" check: must still see it busy. */
-    g_assert_cmphex(qtest_readl(qts, R_STATUS) & STATUS_DMA_BUSY, ==,
-                    STATUS_DMA_BUSY);
-    /* Loop 2 condition: exits immediately, engine already finished. */
-    g_assert_cmphex(qtest_readl(qts, R_STATUS) & STATUS_DMA_BUSY, ==, 0);
-    /* Confirmatory "never finished?" check: must still see it clear. */
-    g_assert_cmphex(qtest_readl(qts, R_STATUS) & STATUS_DMA_BUSY, ==, 0);
-
-    /* Step 5: driver clears DMA_DONE. */
-    qtest_writel(qts, R_STATUS, STATUS_DMA_DONE);
-    g_assert_cmphex(qtest_readl(qts, R_STATUS) & STATUS_DMA_DONE, ==, 0);
-
-    qtest_quit(qts);
-}
-
-/*
- * A DMA read clocks 0xFF out for every byte (SD -> mem, loopback stands in
- * for a card here) and must land exactly that many bytes at DMA_ADDR.
- */
-static void test_dma_read_lands_bytes(void)
-{
-    QTestState *qts = qtest_init("-M river,soc=delta-v1");
-    uint8_t buf[16];
-    uint32_t i;
-
-    qtest_writel(qts, R_CTRL, CTRL_ENABLE | CTRL_LOOPBACK);
-    qtest_writeq(qts, R_DMA_ADDR, DMA_TARGET);
-    qtest_writel(qts, R_DMA_LEN, sizeof(buf));
-    qtest_writel(qts, R_DMA_CTRL, DMA_CTRL_START);
-
-    qtest_memread(qts, DMA_TARGET, buf, sizeof(buf));
-    for (i = 0; i < sizeof(buf); i++) {
-        g_assert_cmphex(buf[i], ==, 0xFF);
-    }
 
     qtest_quit(qts);
 }
@@ -260,14 +164,6 @@ int main(int argc, char **argv)
                    test_status_bits_no_overrun_collision);
     qtest_add_func("/harbor-spi/status-write-only-with-dma",
                    test_status_write_only_with_dma);
-    qtest_add_func("/harbor-spi/dma-done-write-one-to-clear",
-                   test_status_dma_done_write_one_to_clear);
-    qtest_add_func("/harbor-spi/dma-busy-handshake",
-                   test_dma_busy_handshake);
-    qtest_add_func("/harbor-spi/dma-busy-handshake-driver-order",
-                   test_dma_busy_handshake_driver_order);
-    qtest_add_func("/harbor-spi/dma-read-lands-bytes",
-                   test_dma_read_lands_bytes);
     qtest_add_func("/harbor-spi/dma-inert-without-dma-property",
                    test_dma_inert_without_dma_property);
 

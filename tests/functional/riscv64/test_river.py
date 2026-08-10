@@ -81,8 +81,9 @@ class River(QemuSystemTest):
         self.vm.launch()
 
         # Reaching the SD probe proves the flash XIP window, DRAM, the
-        # first-stage boot loader's copy into DRAM and the SD-over-SPI path
-        # all worked.
+        # first-stage boot loader's copy into DRAM and the SDIO path all
+        # worked. Delta V1 carries a native SD/SDIO/eMMC host, not a SPI
+        # master; only Creek V1 uses SD-in-SPI mode.
         wait_for_console_pattern(self, '[weir] sd: probe done')
 
 

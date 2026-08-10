@@ -47,6 +47,7 @@ config RIVER
     depends on RISCV64
     select DEVICE_TREE
     select HARBOR_QSPI
+    select HARBOR_SDHCI
     select HARBOR_SPI
     select RISCV_ACLINT
     select SD

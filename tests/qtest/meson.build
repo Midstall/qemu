@@ -299,7 +299,7 @@ qtests_riscv64 = ['riscv-csr-test'] + \
    ['iommu-riscv-test'] : []) + \
   (config_all_devices.has_key('CONFIG_K230') ? ['k230-wdt-test'] : []) + \
   (config_all_devices.has_key('CONFIG_RIVER') ?
-   ['harbor-qspi-test', 'harbor-spi-test'] : [])
+   ['harbor-qspi-test', 'harbor-sdhci-test', 'harbor-spi-test'] : [])
 
 qtests_hexagon = ['boot-serial-test']
 

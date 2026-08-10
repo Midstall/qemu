@@ -11,6 +11,7 @@
 
 #include "hw/core/boards.h"
 #include "hw/riscv/riscv_hart.h"
+#include "hw/sd/harbor_sdhci.h"
 #include "hw/ssi/harbor_qspi.h"
 #include "hw/ssi/harbor_spi.h"
 #include "qom/object.h"
@@ -22,6 +23,14 @@ typedef enum RiverSocKind {
     RIVER_SOC_CREEK_V1,
     RIVER_SOC_DELTA_V1,
 } RiverSocKind;
+
+/*
+ * The storage host at RIVER_DEV_SPI's address is fixed by the SoC, not a
+ * board option: Creek V1 carries the Harbor SPI master (with an SD card in
+ * SPI mode) and nothing else, Delta V1 carries a native Harbor SD/SDIO/eMMC
+ * host and nothing else. Creek's SPI has no DMA; see river_create_spi() and
+ * river_create_sdio().
+ */
 
 enum {
     RIVER_DEV_CLINT,
@@ -44,6 +53,7 @@ struct RiverMachineState {
     MemoryRegion sram;
     HarborQspiState qspi;
     HarborSpiState spi;
+    HarborSdhciState sdio;
 
     RiverSocKind soc;
     uint64_t fsbl_offset;
