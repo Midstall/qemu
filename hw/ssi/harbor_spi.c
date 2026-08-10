@@ -113,6 +113,13 @@ static void harbor_spi_transfer(HarborSpiState *s, uint8_t tx)
 }
 
 /*
+ * No River SoC currently enables the DMA engine below. Creek V1 is the only
+ * one carrying this controller and its SPI master has no DMA, while Delta V1
+ * uses the SD/SDIO host instead. The engine is kept deliberately: Harbor's
+ * controller really does offer it, it was verified working against firmware
+ * while Delta still used SPI, and a later SoC may turn it back on. Do not
+ * remove it as dead code.
+ *
  * The engine writes full bus-width beats: on this 64-bit fabric dma_addr
  * must be 8-byte aligned and dma_len a multiple of 8 (DMA_ALIGN in
  * harbor_spi.zig:135).
