@@ -75,3 +75,12 @@ pl181_data_engine_idle(void) "data engine idle"
 # aspeed_sdhci.c
 aspeed_sdhci_read(uint64_t addr, uint32_t size, uint64_t data) "@0x%" PRIx64 " size %u: 0x%" PRIx64
 aspeed_sdhci_write(uint64_t addr, uint32_t size, uint64_t data) "@0x%" PRIx64 " size %u: 0x%" PRIx64
+
+# harbor_sdhci.c
+harbor_sdhci_cmd(uint32_t index, uint32_t arg, uint32_t resp_type, int data, int read, int adma) "CMD%u arg 0x%08x resp %u data %d read %d adma %d"
+harbor_sdhci_cmd_resp(size_t rlen, uint32_t r0) "response %zu bytes r0 0x%08x"
+harbor_sdhci_adma_start(uint64_t desc_ptr, uint32_t total) "chain @0x%" PRIx64 " total %u bytes"
+harbor_sdhci_adma_desc(uint64_t desc_ptr, uint32_t addr, uint32_t len, int end, uint32_t chunk) "desc @0x%" PRIx64 " -> addr 0x%08x len %u end %d chunk %u"
+harbor_sdhci_adma_done(uint32_t bytes_done, uint32_t total) "moved %u of %u bytes"
+harbor_sdhci_read(uint64_t addr, uint32_t val) "@0x%" PRIx64 " -> 0x%08x"
+harbor_sdhci_write(uint64_t addr, uint32_t val) "@0x%" PRIx64 " <- 0x%08x"

@@ -47,6 +47,9 @@ struct HarborSdhciState {
     MemoryRegion mmio;
     SDBus sdbus;
     qemu_irq irq;
+    /* Interrupts are raised from a bottom half, never inline: see the
+     * comment on harbor_sdhci_update_irq(). */
+    QEMUBH *irq_bh;
 
     uint32_t ctrl;
     uint32_t clk_div;

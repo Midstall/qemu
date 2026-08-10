@@ -57,12 +57,16 @@
 #define DMA_TARGET      0x80100000
 #define DMA_DESC        0x80101000
 
+/* Blocks seeded with a known pattern by drive_create(). */
+#define SEEDED_BLOCKS   4
+
 char *sd_path;
 
 static void drive_create(void)
 {
     GError *error = NULL;
     int fd, ret;
+    unsigned blk;
 
     fd = g_file_open_tmp("harbor_sdhci_XXXXXX", &sd_path, &error);
     if (fd == -1) {
@@ -70,6 +74,22 @@ static void drive_create(void)
     }
     ret = ftruncate(fd, 64 * 1024 * 1024);
     g_assert_cmpint(ret, ==, 0);
+
+    /*
+     * Seed the first few blocks with a per-block pattern. A zero-filled image
+     * cannot tell a working read apart from a model that returns zeros no
+     * matter what, which is exactly the failure worth catching here.
+     */
+    for (blk = 0; blk < SEEDED_BLOCKS; blk++) {
+        uint8_t pattern[512];
+        int i;
+
+        for (i = 0; i < 512; i++) {
+            pattern[i] = (uint8_t)(blk * 7 + i);
+        }
+        ret = pwrite(fd, pattern, sizeof(pattern), blk * 512);
+        g_assert_cmpint(ret, ==, 512);
+    }
     close(fd);
 }
 
@@ -240,6 +260,47 @@ static uint32_t sdio_identify(QTestState *qts)
     return rca;
 }
 
+/*
+ * Read a block other than the first and check the payload matches THAT
+ * block. A model that ignored the command argument, or always restarted the
+ * card at offset zero, would still pass a block-0-only test.
+ */
+static void test_adma_reads_the_addressed_block(void)
+{
+    QTestState *qts = sdio_start();
+    uint8_t desc[8];
+    uint8_t buf[512];
+    uint32_t status;
+    unsigned blk;
+    int i;
+
+    sdio_identify(qts);
+
+    for (blk = 1; blk < SEEDED_BLOCKS; blk++) {
+        stl_le_p(&desc[0], DMA_TARGET);
+        stl_le_p(&desc[4], 512 | (1U << 31));
+        qtest_memwrite(qts, DMA_DESC, desc, sizeof(desc));
+
+        memset(buf, 0xa5, sizeof(buf));
+        qtest_memwrite(qts, DMA_TARGET, buf, sizeof(buf));
+
+        qtest_writel(qts, R_BLK_SIZE, 512);
+        qtest_writel(qts, R_BLK_COUNT, 1);
+        qtest_writel(qts, R_ADMA_ADDR, DMA_DESC);
+        status = sdio_cmd(qts, READ_SINGLE, blk * 512, RESP_SHORT,
+                          F_DATA | F_READ | F_DMA);
+
+        g_assert_cmphex(status & I_DATA_DONE, ==, I_DATA_DONE);
+
+        qtest_memread(qts, DMA_TARGET, buf, sizeof(buf));
+        for (i = 0; i < (int)sizeof(buf); i++) {
+            g_assert_cmphex(buf[i], ==, (uint8_t)(blk * 7 + i));
+        }
+    }
+
+    qtest_quit(qts);
+}
+
 static void test_adma_descriptor_transfer_lands_bytes(void)
 {
     QTestState *qts = sdio_start();
@@ -269,9 +330,8 @@ static void test_adma_descriptor_transfer_lands_bytes(void)
     g_assert_cmphex(status & I_DATA_DONE, ==, I_DATA_DONE);
 
     qtest_memread(qts, DMA_TARGET, buf, sizeof(buf));
-    /* A freshly ftruncate()'d image reads back as zero. */
     for (i = 0; i < (int)sizeof(buf); i++) {
-        g_assert_cmphex(buf[i], ==, 0);
+        g_assert_cmphex(buf[i], ==, (uint8_t)i);
     }
 
     qtest_quit(qts);
@@ -295,6 +355,8 @@ int main(int argc, char **argv)
                    test_cmd_timeout_without_card);
     qtest_add_func("/harbor-sdhci/adma-descriptor-transfer",
                    test_adma_descriptor_transfer_lands_bytes);
+    qtest_add_func("/harbor-sdhci/adma-addressed-block",
+                   test_adma_reads_the_addressed_block);
 
     ret = g_test_run();
 

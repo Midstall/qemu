@@ -29,6 +29,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "hw/core/irq.h"
 #include "hw/core/sysbus.h"
@@ -37,6 +38,7 @@
 #include "system/address-spaces.h"
 #include "system/dma.h"
 #include "qom/object.h"
+#include "trace.h"
 
 #define TYPE_HARBOR_SDHCI_BUS "harbor-sdhci-bus"
 /* Reuses the SDBus typedef from TYPE_SD_BUS, as bcm2835-sdhost-bus does. */
@@ -95,9 +97,32 @@ DECLARE_INSTANCE_CHECKER(SDBus, HARBOR_SDHCI_BUS, TYPE_HARBOR_SDHCI_BUS)
  */
 #define ADMA_MAX_DESCRIPTORS    256
 
+static void harbor_sdhci_irq_bh(void *opaque)
+{
+    HarborSdhciState *s = opaque;
+
+    qemu_set_irq(s->irq, !!(s->int_status & s->int_enable));
+}
+
+/*
+ * Raise the interrupt from a bottom half rather than inline.
+ *
+ * The command and ADMA engines complete synchronously inside the register
+ * write that starts them, so calling qemu_set_irq() here would deliver the
+ * interrupt while the guest is still executing inside the critical section
+ * that issued the command. Real hardware cannot do that: the transfer takes
+ * SD clocks, and the interrupt arrives long after the driver has dropped its
+ * lock. A guest driver that takes a spinlock around submission and takes the
+ * same lock in its handler therefore deadlocks against this model on a
+ * single-CPU machine, spinning forever in do_raw_spin_lock().
+ *
+ * Deferring to a bottom half restores the ordering the driver is entitled to
+ * assume: the write returns, the guest leaves its critical section, and only
+ * then does the interrupt land.
+ */
 static void harbor_sdhci_update_irq(HarborSdhciState *s)
 {
-    qemu_set_irq(s->irq, !!(s->int_status & s->int_enable));
+    qemu_bh_schedule(s->irq_bh);
 }
 
 static uint32_t harbor_sdhci_status(HarborSdhciState *s)
@@ -108,9 +133,16 @@ static uint32_t harbor_sdhci_status(HarborSdhciState *s)
         status |= STATUS_CARD_DETECT;
     }
     /*
-     * The command and ADMA engines both run to completion inside the
-     * register write that starts them, so busy is never observed set by a
-     * guest that reads STATUS after that write returns.
+     * The command and ADMA engines run to completion inside the register
+     * write that starts them, so busy is never observed set by a guest that
+     * reads STATUS afterwards.
+     *
+     * Announcing completion from a bottom half instead, so that a polling
+     * driver sees busy at least once as it would on real hardware, was tried
+     * and is far too slow: it costs a main-loop round trip per 512-byte
+     * transfer, and the firmware's own UEFI block reads made no measurable
+     * progress in 49 minutes. The interrupt is still deferred, which is cheap
+     * because it fires once per request rather than once per transfer.
      */
     if (s->data_active && s->data_remain > 0) {
         status |= STATUS_DATA_READY;
@@ -141,14 +173,22 @@ static bool harbor_sdhci_adma_transfer(HarborSdhciState *s, bool is_read,
         return true;
     }
 
+    trace_harbor_sdhci_adma_start(desc_ptr, total_len);
+
     for (i = 0; i < ADMA_MAX_DESCRIPTORS && bytes_done < total_len; i++) {
         uint8_t desc_words[8];
         uint32_t addr, ctrl, len, chunk;
-        bool end;
+        bool end, ok;
         uint8_t *buf;
 
-        dma_memory_read(&address_space_memory, desc_ptr, desc_words,
-                        sizeof(desc_words), MEMTXATTRS_UNSPECIFIED);
+        if (dma_memory_read(&address_space_memory, desc_ptr, desc_words,
+                            sizeof(desc_words), MEMTXATTRS_UNSPECIFIED)
+            != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: cannot fetch ADMA descriptor at 0x%"
+                          HWADDR_PRIx "\n", __func__, desc_ptr);
+            return false;
+        }
         addr = ldl_le_p(&desc_words[0]);
         ctrl = ldl_le_p(&desc_words[4]);
         len = ctrl & ADMA_DESC_LEN_MASK;
@@ -166,17 +206,28 @@ static bool harbor_sdhci_adma_transfer(HarborSdhciState *s, bool is_read,
             chunk = total_len - bytes_done;
         }
 
+        trace_harbor_sdhci_adma_desc(desc_ptr, addr, len, end, chunk);
+
         buf = g_malloc(chunk);
         if (is_read) {
             sdbus_read_data(&s->sdbus, buf, chunk);
-            dma_memory_write(&address_space_memory, addr, buf, chunk,
-                             MEMTXATTRS_UNSPECIFIED);
+            ok = dma_memory_write(&address_space_memory, addr, buf, chunk,
+                                  MEMTXATTRS_UNSPECIFIED) == MEMTX_OK;
         } else {
-            dma_memory_read(&address_space_memory, addr, buf, chunk,
-                            MEMTXATTRS_UNSPECIFIED);
-            sdbus_write_data(&s->sdbus, buf, chunk);
+            ok = dma_memory_read(&address_space_memory, addr, buf, chunk,
+                                 MEMTXATTRS_UNSPECIFIED) == MEMTX_OK;
+            if (ok) {
+                sdbus_write_data(&s->sdbus, buf, chunk);
+            }
         }
         g_free(buf);
+
+        if (!ok) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: ADMA %s of 0x%x bytes at 0x%x failed\n",
+                          __func__, is_read ? "write" : "read", chunk, addr);
+            return false;
+        }
 
         bytes_done += chunk;
         desc_ptr += 8;
@@ -185,6 +236,8 @@ static bool harbor_sdhci_adma_transfer(HarborSdhciState *s, bool is_read,
             break;
         }
     }
+
+    trace_harbor_sdhci_adma_done(bytes_done, total_len);
 
     return bytes_done == total_len;
 }
@@ -209,13 +262,23 @@ static void harbor_sdhci_do_cmd(HarborSdhciState *s, uint32_t value)
     bool use_adma = (value & CMD_USE_ADMA) != 0;
     bool cmd_ok = false;
 
-    s->cmd = index | (resp_type << CMD_RESP_SHIFT);
+    /*
+     * Keep the whole written value: a guest that reads CMD back expects the
+     * data-present, direction and DMA bits it wrote, not just the index and
+     * response type.
+     */
+    s->cmd = value;
 
     request.cmd = index;
     request.arg = s->cmd_arg;
     request.crc = 0;
 
+    trace_harbor_sdhci_cmd(index, s->cmd_arg, resp_type, data_present,
+                           dir_read, use_adma);
+
     rlen = sdbus_do_command(&s->sdbus, &request, resp, sizeof(resp));
+
+    trace_harbor_sdhci_cmd_resp(rlen, ldl_be_p(&resp[0]));
 
     switch (resp_type) {
     case RESP_NONE:
@@ -373,6 +436,8 @@ static void harbor_sdhci_write(void *opaque, hwaddr addr, uint64_t val64,
     HarborSdhciState *s = opaque;
     uint32_t value = val64;
 
+    trace_harbor_sdhci_write(addr, value);
+
     switch (addr) {
     case HARBOR_SDHCI_R_CTRL:
         s->ctrl = value & CTRL_WMASK;
@@ -465,6 +530,7 @@ static void harbor_sdhci_realize(DeviceState *dev, Error **errp)
                           TYPE_HARBOR_SDHCI, 0x1000);
     sysbus_init_mmio(sbd, &s->mmio);
     sysbus_init_irq(sbd, &s->irq);
+    s->irq_bh = qemu_bh_new(harbor_sdhci_irq_bh, s);
 }
 
 static void harbor_sdhci_init(Object *obj)
