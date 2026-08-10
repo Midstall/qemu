@@ -318,6 +318,13 @@ static void river_create_fdt(RiverMachineState *s, const MemMapEntry *memmap)
         qemu_fdt_setprop_cell(fdt, name, "interrupts", RIVER_SPI_IRQ);
         qemu_fdt_setprop_cell(fdt, name, "bus-width", 4);
         qemu_fdt_setprop_cell(fdt, name, "max-frequency", 50000000);
+        /*
+         * The controller's input clock, which the driver divides down to get
+         * the SD clock. max-frequency above is the ceiling on the SD bus and
+         * is not a substitute: without this the host cannot derive its clock
+         * and refuses to probe.
+         */
+        qemu_fdt_setprop_cell(fdt, name, "clock-frequency", RIVER_CLOCK_FREQ);
         g_free(name);
     } else {
         /*
@@ -342,6 +349,11 @@ static void river_create_fdt(RiverMachineState *s, const MemMapEntry *memmap)
         qemu_fdt_setprop_cell(fdt, name, "#size-cells", 0);
         qemu_fdt_setprop_cell(fdt, name, "interrupt-parent", plic_phandle);
         qemu_fdt_setprop_cell(fdt, name, "interrupts", RIVER_SPI_IRQ);
+        /*
+         * The controller's input clock. SCK is this rate over
+         * 2 * (DIVIDER + 1), so a driver cannot pick a divider without it.
+         */
+        qemu_fdt_setprop_cell(fdt, name, "clock-frequency", RIVER_CLOCK_FREQ);
         g_free(name);
 
         name = g_strdup_printf("/soc/spi@%" HWADDR_PRIx "/mmc@0",
